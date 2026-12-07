@@ -3,10 +3,17 @@
   const M = ShiftModel, U = AstroUI, $ = U.$;
   const colours = ["#187e91", "#d05b32", "#7553ae", "#34834c", "#b63b75", "#826226", "#316bd0", "#8d5342"];
   const dataControls = ["model_type", "noise_model", "noise_min", "noise_max", "n_noise", "num_samples", "sample_min", "sample_max", "seed"];
-  const fitControls = ["model_min", "model_max", "nmodels", "weighting", "correct_htrsk"];
+  const fitControls = ["model_min", "model_max", "nmodels", "weighting"];
+  const presets = {
+    gaussian: { model_min: .7, model_max: 1.3, plot_type: "correlation" },
+    linear: { model_type: "linear", model_min: .7, model_max: 1.3, plot_type: "correlation" },
+    poissonian: { model_type: "poissonian", sample_min: -2, sample_max: 2, noise_min: -.3, noise_max: .3, num_samples: 1.7 },
+    gamma: { model_type: "gamma", sample_min: -2, sample_max: 2, noise_min: -.7, noise_max: -.1, num_samples: 1.7 }
+  };
   let data = null, groups = null, generation = 0, displayRevision = 0;
   const fmt = value => value === null || !Number.isFinite(value) ? "—" : U.number(value);
   const pair = (a, b, label = "SD") => `${fmt(a)}${b === null ? ` · ${label} unavailable` : ` ± ${fmt(b)}`}`;
+  const parameterName = () => data.config.family === "gaussian" ? "Width" : data.config.family === "linear" ? "Slope" : "Log-mean slope";
 
   function number(id) {
     const raw = $(id).value;
@@ -25,7 +32,7 @@
 
   function readFit() {
     return { widthMin: number("model_min"), widthMax: number("model_max"), models: number("nmodels"),
-      weighting: $("weighting").value, residual: $("correct_htrsk").checked };
+      weighting: $("weighting").value };
   }
 
   function guard(action) {
@@ -42,6 +49,7 @@
       U.blank($("fit-plot"), "Check the settings above to continue.");
       $("status").textContent = "No fit displayed. Correct the invalid settings; no defaults were substituted.";
       $("legend").replaceChildren();
+      ["data-summary", "truth-summary", "weight-summary", "interval-note", "plot-note"].forEach(id => { $(id).textContent = ""; });
     }
   }
 
@@ -49,6 +57,12 @@
     U.outputs();
     $("repeats-label").textContent = `${Math.round(10 ** Number($("n_noise").value)).toLocaleString()} realisations (rounded to an integer).`;
     $("samples-label").textContent = `${Math.round(10 ** Number($("num_samples").value)).toLocaleString()} evenly spaced x positions (rounded).`;
+    $("noise-help").textContent = {
+      linear: "Scale is the additive Gaussian measurement SD.",
+      gaussian: "Scale is the additive Gaussian measurement SD, not the signal width.",
+      poissonian: "Scale q sets known exposure e = q⁻². Rates have SD √(exp(x)/e); constant exposure is not constant SD.",
+      gamma: "Scale q is the relative SD; known Gamma shape κ = q⁻². Absolute SD is exp(x) q."
+    }[$("model_type").value];
   }
 
   function generate() {
@@ -70,9 +84,13 @@
     $("main").dataset.fitRevision = String(Number($("main").dataset.fitRevision || 0) + 1);
     const c = data.config;
     $("data-summary").textContent = `${c.samples} x positions × ${c.repeats} realisations · seed ${c.seed}`;
-    $("truth-summary").textContent = c.family === "linear" ? "y = x · true intercept 0" : "N(0, 1) · true centroid 0";
-    $("weight-summary").textContent = settings.residual ? "Residual heuristic · no analytic intervals"
-      : { legacy: "Original 1/SD · not inverse variance", equal: "Equal weights", known: "Known inverse variance · 1/SD²" }[settings.weighting];
+    $("truth-summary").textContent = { linear: "y = x · true intercept 0", gaussian: "N(0, 1) · true centroid 0",
+      poissonian: "Mean rate exp(x) · true log-intercept 0", gamma: "Mean exp(x) · true log-intercept 0" }[c.family];
+    $("weight-summary").textContent = settings.weighting === "equal" ? "Unweighted least squares · comparison"
+      : c.family === "poissonian" ? "Poisson likelihood · known exposures"
+        : c.family === "gamma" ? "Gamma likelihood · known shapes" : "Gaussian likelihood · inverse variance";
+    $("model_min").labels[0].textContent = `Min ${parameterName().toLowerCase()}`;
+    $("model_max").labels[0].textContent = `Max ${parameterName().toLowerCase()}`;
     render();
   }
 
@@ -104,7 +122,7 @@
   function dataPlot(j) {
     const x = data.x, obs = data.observations[j], sigma = data.sigma;
     const curveX = U.linspace(x[0], x.at(-1), 240);
-    const truth = curveX.map(v => data.config.family === "linear" ? v : Astro.normalPdf(v));
+    const truth = M.predict(curveX, { shift: 0, amplitude: 1 }, 1, data.config.family);
     const curves = groups.map(g => {
       const count = Math.min(100, g.fits.length);
       const indices = Array.from({ length: count }, (_, i) => count === 1 ? 0 : Math.round(i * (g.fits.length - 1) / (count - 1)));
@@ -115,7 +133,7 @@
     });
     const allY = [...truth, ...obs.map((y, i) => y - sigma[i]), ...obs.map((y, i) => y + sigma[i])];
     for (const c of curves) { allY.push(...c.selected); for (const ys of c.ensemble) allY.push(...ys); }
-    const frame = plot(U.extent(x, 0.02), U.extent(allY), "x", "Observed response");
+    const frame = plot(U.extent(x, 0.02), U.extent(allY), "x", data.config.family === "poissonian" ? "Observed count rate" : "Observed response");
     frame.clip();
     groups.forEach((g, i) => {
       frame.ctx.globalAlpha = 0.08;
@@ -137,41 +155,50 @@
     U.points(frame, x.map((v, i) => [v, obs[i]]), "#172b3b", x.length > 500 ? 1.3 : 2.3);
     frame.ctx.restore();
     addLegend("True curve", "#172b3b", true);
-    $("plot-note").textContent = `Points and ±1 generating-SD bars: realisation ${j + 1}. Bold coloured curves: its fitted models. Faint curves: ${Math.min(100, data.observations.length)} evenly selected realisations per model (display only; every realisation is fitted).`;
+    $("plot-note").textContent = `Points and ±1 generating-SD bars (not confidence limits): realisation ${j + 1}. Bold coloured curves: its fitted models. Faint curves: ${Math.min(100, data.observations.length)} evenly selected realisations per model (display only; every realisation is fitted).`;
   }
 
   function biasPlot() {
-    const values = groups.flatMap(g => g.fits.map(f => f.shift));
+    const values = groups.flatMap(g => g.fits.map(f => f.shift)).filter(Number.isFinite);
+    if (!values.length) {
+      U.blank($("fit-plot"), "No finite log-intercepts: every realisation has zero total counts.");
+      $("plot-note").textContent = "Zero-count fits have log-intercept −∞, not zero. No finite-shift histogram is available.";
+      return;
+    }
     const [lo, hi] = values.reduce(([a, b], v) => [Math.min(a, v), Math.max(b, v)], [-0.2, 0.2]);
     const bins = 40, step = (hi - lo) / bins;
     const histograms = groups.map(g => {
       const counts = Array(bins).fill(0);
-      for (const f of g.fits) counts[Math.min(bins - 1, Math.floor((f.shift - lo) / step))]++;
-      return counts.flatMap((n, k) => [[lo + k * step, n / (g.fits.length * step)], [lo + (k + 1) * step, n / (g.fits.length * step)]]);
+      const finite = g.fits.filter(f => Number.isFinite(f.shift));
+      if (!finite.length) return [];
+      for (const f of finite) counts[Math.min(bins - 1, Math.floor((f.shift - lo) / step))]++;
+      return counts.flatMap((n, k) => [[lo + k * step, n / (finite.length * step)], [lo + (k + 1) * step, n / (finite.length * step)]]);
     });
     const top = Math.max(...histograms.flatMap(p => p.map(v => v[1])));
-    const frame = plot([lo, hi], [0, top * 1.12], data.config.family === "linear" ? "Fitted intercept (true 0)" : "Fitted centroid (true 0)", "Histogram density");
+    const shiftLabel = data.config.family === "gaussian" ? "Fitted centroid" : data.config.family === "linear" ? "Fitted intercept" : "Fitted log-intercept";
+    const frame = plot([lo, hi], [0, top * 1.12], `${shiftLabel} (true 0)`, "Histogram density");
     frame.clip();
     vertical(frame, 0, "#172b3b", [5, 4]);
-    histograms.forEach((points, i) => U.line(frame, points, colours[i], 2));
+    histograms.forEach((points, i) => { if (points.length) U.line(frame, points, colours[i], 2); });
     frame.ctx.restore();
     addLegend("True zero shift", "#172b3b", true);
-    $("plot-note").textContent = "Common-bin, unit-area histograms of every fitted shift. A single realisation cannot establish a bias or an empirical spread. These are simulation distributions, not parameter posteriors.";
+    $("plot-note").textContent = "Common-bin, unit-area histograms of finite fitted shifts; unbounded zero-count fits are excluded and counted below. A single realisation cannot establish a bias or empirical spread. These are simulation distributions, not parameter posteriors.";
   }
 
   function trendPlot() {
-    const widths = groups.map(g => g.width), values = groups.flatMap(g => g.fits.map(f => f.shift));
-    const canTrend = data.observations.length >= 2 && widths[0] !== widths.at(-1);
+    const widths = groups.map(g => g.width), values = groups.flatMap(g => g.fits.map(f => f.shift)).filter(Number.isFinite);
+    const pairedCount = groups[0].fits.filter((_, j) => groups.every(g => Number.isFinite(g.fits[j].shift))).length;
+    const canTrend = pairedCount >= 2 && widths[0] !== widths.at(-1);
     const trend = canTrend ? M.biasTrend(groups) : [];
     const yrValues = [...values, 0, ...trend.flatMap(t => [t.mean - M.Z95 * t.sd, t.mean + M.Z95 * t.sd])];
-    const frame = plot(U.extent(widths, .12), U.extent(yrValues), data.config.family === "linear" ? "Fixed model slope" : "Fixed model width (SD)", "Fitted shift (true 0)");
+    const frame = plot(U.extent(widths, .12), U.extent(yrValues), `Fixed ${parameterName().toLowerCase()}`, "Fitted shift (true 0)");
     frame.clip();
     U.line(frame, [[widths[0], 0], [widths.at(-1), 0]], "#172b3b", 1, [5, 4]);
     groups.forEach((g, i) => {
       frame.ctx.globalAlpha = .3;
-      U.points(frame, g.fits.map(f => [g.width, f.shift]), colours[i], 2.1);
+      U.points(frame, g.fits.filter(f => Number.isFinite(f.shift)).map(f => [g.width, f.shift]), colours[i], 2.1);
       frame.ctx.globalAlpha = 1;
-      U.points(frame, [[g.width, g.summary.mean]], colours[i], 5);
+      if (g.summary.finiteCount) U.points(frame, [[g.width, g.summary.mean]], colours[i], 5);
       U.line(frame, [[g.width - .008, g.reference.shift], [g.width + .008, g.reference.shift]], "#172b3b", 3);
     });
     if (canTrend) {
@@ -182,11 +209,13 @@
       }
     }
     frame.ctx.restore();
-    addLegend("Mean ±1.96 MC SE", "#172b3b", true);
-    addLegend("Realisation trend ±1.96 SD", "#697b89", true);
+    if (canTrend) {
+      addLegend("Mean ±1.96 MC SE", "#172b3b", true);
+      addLegend("Realisation trend ±1.96 SD", "#697b89", true);
+    }
     $("plot-note").textContent = canTrend
-      ? "Points: every fitted shift (no random jitter); large points: group means; black ticks: noiseless base-weight references. Solid line: descriptive linear trend. Dashed inner and dotted outer bands respect paired realisations; not classical regression prediction intervals or a guarantee of linearity."
-      : "Trend bands need at least two realisations and distinct fixed parameters. Points show individual fits; large points are means and black ticks are noiseless references.";
+      ? "Points: finite fitted shifts (no random jitter); large points: finite-fit means; black ticks: noiseless references. Solid line: descriptive linear trend. Bands use finite paired realisations; not classical regression prediction intervals or a guarantee of linearity."
+      : "Trend bands need at least two finite paired realisations and distinct fixed parameters. Points show finite fits; large points are finite-fit means and black ticks are noiseless references.";
   }
 
   function render() {
@@ -204,20 +233,23 @@
     if (mode === "data_model") dataPlot(j);
     else if (mode === "bias") biasPlot();
     else trendPlot();
-    groups.forEach((g, i) => addLegend(`${data.config.family === "linear" ? "Slope" : "Width"} ${fmt(g.width)}`, colours[i]));
+    groups.forEach((g, i) => addLegend(`${parameterName()} ${fmt(g.width)}`, colours[i]));
     U.table("fit-table", groups.map(g => {
       const f = g.fits[j], s = g.summary;
       const coverage = s.intervalCount ? `${(100 * s.coverageTruth).toFixed(1)}% / ${(100 * s.coverageReference).toFixed(1)}% (n=${s.intervalCount})` : "Unavailable (n=0)";
-      return [fmt(g.width), pair(f.shift, f.se) + (f.boundary ? " · boundary" : ""),
+      return [fmt(g.width), f.shift === null ? "−∞ · zero total counts" : pair(f.shift, f.se) + (f.boundary ? " · boundary" : ""),
         f.amplitude === null ? "Not fitted" : pair(f.amplitude, f.amplitudeSE),
-        pair(s.mean, s.mcse, "MC SE"), fmt(s.sd), pair(s.reference, s.referenceSE), coverage];
+        s.finiteCount ? `${pair(s.mean, s.mcse, "MC SE")} (n=${s.finiteCount})` : "Unavailable (n=0)",
+        fmt(s.sd), pair(s.reference, s.referenceSE), coverage];
     }));
     const boundaryCount = groups.reduce((s, g) => s + g.summary.boundaryCount, 0);
     const unavailable = groups.reduce((s, g) => s + g.fits.length - g.summary.intervalCount, 0);
-    $("status").textContent = `${groups.length} fixed models × ${data.observations.length} paired realisations fitted. Shown: realisation ${j + 1}. ${boundaryCount} boundary fits; ${unavailable} fits without analytic intervals.`;
-    $("interval-note").textContent = $("correct_htrsk").checked
-      ? "Residual-based correction is a data-dependent heuristic: only empirical scatter and MC SE are reported for these noisy fits. The noiseless reference and its local SD still use the base weights. No heuristic coverage claim is made."
-      : `${data.config.family === "linear" ? "Intercept SDs and normal intervals are exact" : "Gaussian centroid/amplitude SDs and normal intervals are local approximations"}, conditional on fixed ${data.config.family === "linear" ? "slope" : "width"}, using the generating noise SDs. Truth is known, not uncertain. Coverage of true zero and of the noiseless reference can differ under misspecification.`;
+    const unbounded = groups.reduce((s, g) => s + g.fits.length - g.summary.finiteCount, 0);
+    $("status").textContent = `${groups.length} fixed models × ${data.observations.length} paired realisations fitted. Shown: realisation ${j + 1}. ${boundaryCount} boundary fits; ${unbounded} unbounded log-intercepts; ${unavailable} fits without symmetric intervals.`;
+    const uncertainty = data.config.family === "linear" ? "Intercept SDs and normal intervals are exact at fixed slope."
+      : data.config.family === "gaussian" ? "Centroid/amplitude SDs and normal intervals are local approximations at fixed width."
+        : "Amplitude SDs are exact at fixed slope; log-intercept SDs and normal intervals are local approximations, not exact low-count or skew-response intervals.";
+    $("interval-note").textContent = `${uncertainty} All use known generating variances, not estimated residual errors. Truth is known, not uncertain. Coverage is conditional on intervals being available; truth and noiseless-reference coverage can differ under misspecification.${unbounded ? " Zero-count fits are excluded from finite-shift summaries: those means are conditional, not unconditional bias estimates." : ""}`;
     $("main").dataset.displayRevision = String(++displayRevision);
   }
 
@@ -231,6 +263,18 @@
     ["plot_type", "realisation", "annot_cex"].forEach(id => $(id).addEventListener("change", () => guard(render)));
     $("controls").addEventListener("input", updateOutputs);
     $("generate").addEventListener("click", () => guard(generate));
+    $("new-noise").addEventListener("click", () => guard(() => {
+      const seed = number("seed");
+      Astro.check(Number.isInteger(seed) && seed >= 0 && seed < 2147483647, "To generate new noise, use an integer seed from 0 to 2147483646.");
+      $("seed").value = String(seed + 1);
+      generate();
+    }));
+    $("reset").addEventListener("click", () => guard(() => { $("controls").reset(); generate(); }));
+    document.querySelectorAll("[data-preset]").forEach(button => button.addEventListener("click", () => guard(() => {
+      $("controls").reset();
+      for (const [id, value] of Object.entries(presets[button.dataset.preset])) $(id).value = String(value);
+      generate();
+    })));
     new ResizeObserver(() => {
       if (groups && $("error").hidden) guard(render);
     }).observe($("fit-plot"));

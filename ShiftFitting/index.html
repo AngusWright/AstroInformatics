@@ -11,13 +11,15 @@
   <script src="model.js" defer></script>
   <script src="app.js" defer></script>
   <style>
-    .checkbox { display:flex; gap:.5rem; align-items:center; }
-    .checkbox input { width:auto; }
     .paired { display:grid; grid-template-columns:1fr 1fr; gap:.6rem; }
     .paired > div { min-width:0; }
+    .preset-grid { display:grid; grid-template-columns:1fr 1fr; gap:.4rem; margin-top:.8rem; }
+    .preset-grid button { font-size:.8rem; }
+    .transport { display:flex; flex-wrap:wrap; gap:.4rem; margin-top:.7rem; }
     .legend-item { display:inline-flex; align-items:center; gap:.35rem; margin:.2rem .7rem .2rem 0; }
     .swatch { display:inline-block; width:1.1rem; height:.22rem; }
     .metric-grid { margin:1rem 0; }
+    .metric strong { font-size:1.05rem; line-height:1.5; }
     #fit-plot { height:430px; }
     .table-wrap { max-width:100%; overflow-x:auto; }
     .table-wrap th { white-space:normal; min-width:6rem; }
@@ -30,7 +32,7 @@
   <header class="masthead">
     <div><a class="eyebrow" href="../">Astroinformatics / Astrostatistics</a>
       <h1>Shift Fitting under Heteroskedasticity</h1>
-      <p>A wrong width can move a peak. Unequal uncertainties decide which data pull hardest.</p>
+      <p>A wrong width or slope can create a systematic shift. The observation model decides how each measurement contributes.</p>
     </div>
     <a class="lecture-link" href="https://anguswright.github.io/LectureNotes/IntroductionToStatistics_Section4b_html.html">Read the lecture →</a>
   </header>
@@ -39,25 +41,32 @@
       <details id="settings" open>
         <summary>Experiment and fitting settings</summary>
         <form id="controls" novalidate>
+          <div class="preset-grid" aria-label="Guided examples">
+            <button id="preset-gaussian" type="button" data-preset="gaussian">Wrong peak width</button>
+            <button id="preset-linear" type="button" data-preset="linear">Wrong line slope</button>
+            <button id="preset-poissonian" type="button" data-preset="poissonian">Poisson counts</button>
+            <button id="preset-gamma" type="button" data-preset="gamma">Gamma response</button>
+          </div>
           <fieldset>
             <legend>1 · Generate an experiment</legend>
-            <label for="model_type">Model type / truth</label>
+            <label for="model_type">Experiment / true mean</label>
             <select id="model_type">
               <option value="gaussian">Gaussian · unit-area N(0, 1)</option>
               <option value="linear">Linear · y = x</option>
-              <option value="poissonian" disabled>Poissonian · not implemented in R</option>
-              <option value="gamma" disabled>Gamma · not implemented in R</option>
+              <option value="poissonian">Poisson counts · mean rate exp(x)</option>
+              <option value="gamma">Gamma response · mean exp(x)</option>
             </select>
-            <label for="noise_model">Noise SD across x</label>
+            <label for="noise_model">Noise scale across x</label>
             <select id="noise_model">
               <option value="constant">Constant · arithmetic mean of endpoints</option>
-              <option value="linear">Linear in SD</option>
-              <option value="log-linear" selected>Log-linear in SD</option>
+              <option value="linear">Linear in scale</option>
+              <option value="log-linear" selected>Log-linear in scale</option>
             </select>
             <div class="paired">
-              <div><label for="noise_min">Min log10 SD</label><input id="noise_min" type="number" min="-3" max="1" step=".01" value="-2" required></div>
-              <div><label for="noise_max">Max log10 SD</label><input id="noise_max" type="number" min="-3" max="1" step=".01" value="-1" required></div>
+              <div><label for="noise_min">Min log10 scale</label><input id="noise_min" type="number" min="-3" max="1" step=".01" value="-2" required></div>
+              <div><label for="noise_max">Max log10 scale</label><input id="noise_max" type="number" min="-3" max="1" step=".01" value="-1" required></div>
             </div>
+            <p id="noise-help" class="hint"></p>
             <label for="n_noise">Noise realisations · log10 <output for="n_noise"></output></label>
             <input id="n_noise" type="range" min="0" max="4" step=".01" value="2">
             <p id="repeats-label" class="hint"></p>
@@ -70,7 +79,11 @@
             </div>
             <label for="seed">Data seed</label>
             <input id="seed" type="number" min="0" max="2147483647" step="1" value="666" required>
-            <button id="generate" class="primary" type="button">Generate data</button>
+            <div class="transport">
+              <button id="generate" class="primary" type="button">Generate data</button>
+              <button id="new-noise" type="button">New noise</button>
+              <button id="reset" type="button">Reset</button>
+            </div>
             <p id="pending" class="hint" aria-live="polite">Data settings apply only when you generate.</p>
           </fieldset>
           <fieldset>
@@ -81,14 +94,12 @@
             </div>
             <label for="nmodels">Number of models <output for="nmodels"></output></label>
             <input id="nmodels" type="range" min="2" max="8" step="1" value="3">
-            <label for="weighting">Observation weights in Σ wᵢ residualᵢ²</label>
+            <label for="weighting">Fit objective</label>
             <select id="weighting">
-              <option value="legacy">1 / SD · original R reference</option>
-              <option value="equal">Equal · ignore heteroskedasticity</option>
-              <option value="known">1 / SD² · known Gaussian noise</option>
+              <option value="known">Known observation likelihood</option>
+              <option value="equal">Unweighted least squares · comparison</option>
             </select>
-            <label class="checkbox"><input id="correct_htrsk" type="checkbox"> Residual-based “correction” (R heuristic)</label>
-            <p class="hint">The statistically correct known-noise fit uses 1/SD². The optional residual heuristic is not equivalent and has no calibrated analytic uncertainty.</p>
+            <p class="hint">Gaussian errors use inverse-variance weights, 1/σᵢ². Count and Gamma experiments use their own likelihoods, not Gaussian weighted least squares. Neither choice fixes a wrong mean model.</p>
           </fieldset>
           <fieldset>
             <legend>3 · Inspect without resimulating</legend>
@@ -124,7 +135,7 @@
       <p id="status" class="hint" aria-live="polite"></p>
       <div class="table-wrap">
         <table aria-label="Shift fitting results">
-          <thead><tr><th>Fixed width / slope</th><th>Selected shift ± conditional SD</th><th>Selected amplitude ± SD</th><th>Mean shift ± MC SE</th><th>Empirical shift SD</th><th>Noiseless shift ± local SD</th><th>95% cover truth / reference</th></tr></thead>
+          <thead><tr><th>Fixed width / slope</th><th>Selected shift ± conditional SD</th><th>Selected amplitude ± SD</th><th>Finite-fit mean shift ± MC SE</th><th>Empirical shift SD</th><th>Noiseless shift ± local SD</th><th>95% cover truth / reference (available fits)</th></tr></thead>
           <tbody id="fit-table"></tbody>
         </table>
       </div>
@@ -132,18 +143,24 @@
       <details class="explanation">
         <summary>What is fitted? What does uncertainty mean?</summary>
         <h3>The experiment</h3>
-        <p>Truth is y = x or the unit-normal density N(x; 0, 1). Observations are truth plus independent Normal(0, σᵢ²) noise, on an evenly spaced x grid. The noise SD is constant, linear, or log-linear across x. This is additive Gaussian noise even when fitting a Gaussian-shaped curve; these observations are not Gaussian-distributed x samples.</p>
-        <p>Each fixed slope m fits y = m x + b; the shift is b (true b = 0). Each fixed width s fits y = A N(x; μ, s); the shift is μ (true μ = 0), with unrestricted amplitude A (true A = 1). Widths and slopes are deliberately fixed, not estimated.</p>
-        <h3>Weighting is part of the inference</h3>
-        <p>The R reference minimizes Σ residual²/σ, not the known-noise Gaussian likelihood Σ residual²/σ². Both are available, alongside equal weights. “Correction” preserves its extra step: regress absolute residuals on the fitted response, then multiply the base weights by inverse squared predicted residual size. This is a data-dependent heuristic, not recovery of known σ(x). Negative or zero predicted scales are rejected explicitly.</p>
+        <p>All experiments use independent observations on an evenly spaced x grid. Linear and Gaussian experiments add Normal(0, σᵢ²) measurement noise to y = x or the unit-normal density N(x; 0, 1). A Gaussian-shaped signal is not a sample of Gaussian-distributed x positions.</p>
+        <p>Poisson and Gamma choices describe the <strong>response distribution</strong>, not a probability-density curve in x. Both have true mean response exp(x). Poisson counts satisfy nᵢ ∼ Poisson(eᵢ exp(xᵢ)); the plotted observations are rates yᵢ = nᵢ/eᵢ, using known exposures eᵢ. Gamma observations have known shape κᵢ and rate κᵢ/exp(xᵢ), so they are strictly positive and generally skewed.</p>
+        <p>The noise-scale schedule qᵢ is constant, linear, or log-linear across x. Constant means the arithmetic mean of the scale endpoints. For additive Gaussian errors, σᵢ = qᵢ. For Poisson rates, eᵢ = qᵢ⁻² and σᵢ = √(exp(xᵢ)/eᵢ). For Gamma responses, κᵢ = qᵢ⁻² and σᵢ = exp(xᵢ)/√κᵢ: qᵢ is the relative SD. Thus constant exposure or relative noise need not mean constant absolute SD. Plotted ±1 SD bars illustrate generating scatter, not confidence limits.</p>
+        <h3>What is a shift?</h3>
+        <p>Linear experiments fit y = m x + b with fixed slope m; the shift is intercept b. Gaussian experiments fit y = A N(x; μ, s) with fixed width s and unrestricted amplitude A; the shift is centroid μ. Count and Gamma experiments fit mean response exp(m x + b) = A exp(m x), with fixed log-mean slope m; the shift is log-intercept b, not a displacement in x. Here A = exp(b) is derived, not an extra parameter. Every true shift is zero, every true slope/width is 1, and every true amplitude is 1. Widths and slopes are deliberately controlled, not estimated.</p>
+        <h3>The likelihood is part of the inference</h3>
+        <p>With known additive Gaussian noise, maximizing the likelihood minimizes Σ(yᵢ − fᵢ)²/σᵢ². Unweighted least squares minimizes Σ(yᵢ − fᵢ)² instead. It ignores noise variation and is a comparison, not a heteroskedasticity correction. Neither objective removes bias from a wrong fixed width or slope; even the direction and size of that bias can depend on the objective.</p>
+        <p>For Poisson and Gamma likelihoods write gᵢ = exp(m xᵢ). The fitted amplitudes are Â = Σnᵢ/Σeᵢgᵢ and Â = (Σκᵢyᵢ/gᵢ)/Σκᵢ, respectively. Their unweighted least-squares comparison is Â = Σgᵢyᵢ/Σgᵢ². Counts are sampled as integers, without a Gaussian approximation, and only then converted to rates for plotting. Gaussian inverse-variance fitting is not substituted for either likelihood.</p>
         <h3>Bias, spread and reference</h3>
-        <p>The mean shift estimates bias relative to the true zero shift. MC SE describes uncertainty of that simulation mean; it is not the uncertainty of one fit. Empirical SD describes scatter between noise realisations. The noiseless reference is the optimum for the true curve under the chosen fixed width/slope and base weights; it can differ from zero under misspecification. Its SD is hypothetical noise propagation around that reference, not uncertainty in the known truth.</p>
-        <p>Conditional SD uses the actual generating σᵢ, not an estimated residual variance. It is exact for a linear intercept with fixed weights. For Gaussian centroids and amplitudes it is a local sensitivity approximation using the full residual-curvature Hessian, conditional on the fixed width. It need not give 95% coverage at high noise or with wrong widths. Boundary/singular fits have no symmetric interval; coverage lists only fits with an interval and reports the denominator. The heuristic has no analytic intervals, and its noiseless reference remains the base-weight reference.</p>
-        <p>Precisely, Var(b) = Σwᵢ²σᵢ² / (Σwᵢ)². For Gaussian parameters, the local covariance is H⁻¹BH⁻¹, where J is the fitted-response Jacobian, W = diag(wᵢ), B = JᵀW diag(σᵢ²) WJ, and H = JᵀWJ − Σwᵢrᵢ∇²fᵢ includes residual curvature. Displayed SDs are square roots of covariance diagonals. Coverage is the fraction of available intervals shift ± 1.959964 SD containing zero or the noiseless reference, respectively. MC SE = empirical SD / √(number of realisations).</p>
-        <h3>Deliberate translation decisions</h3>
-        <p>Data are shared across fitted models and held fixed when fit/display controls change: paired comparisons remove the R plot's accidental resimulation. Gaussian centroids are searched across the displayed x interval, with exact amplitude profiling and explicit boundary warnings, rather than trusting one unconstrained local start. A peak outside the sampled interval cannot be reliably identified here.</p>
-        <p>The Bias–Width view shows a descriptive line through group means. Bands propagate paired whole-realisation trends: ±1.96 MC SE for the mean and ±1.96 SD for realisation-to-realisation spread. They are normal approximations, not the independent-observation regression confidence/prediction intervals of the R reference, and the relationship need not be linear. Poissonian and Gamma were selectable labels in R, but selecting either stopped with “not yet implemented”; no corresponding truth, fit or noise likelihood existed. They remain explicitly disabled here. The R linear correction's incorrect “width” argument is fixed to slope.</p>
-        <p>Other display/control differences from R: common-bin histograms replace rectangular-kernel density curves; axes auto-range instead of clipping to fixed y limits; up to 100 ensemble curves are selected deterministically, avoiding the R sampling failure below 100 realisations. Logarithmic counts are rounded explicitly, underidentified fits and excessive workloads are rejected rather than silently altered, and annotation scaling affects headings and legends. Data settings apply with Generate data; fit settings refit existing observations, and figure, realisation and annotation settings only redraw.</p>
+        <p>The mean shift estimates bias relative to the true zero shift. MC SE describes uncertainty of that simulation mean, not one fit. Empirical SD describes scatter between realisations. The noiseless reference fits the true mean response under the chosen fixed width/slope and objective; it can differ from zero under misspecification. Its SD is hypothetical noise propagation around that reference, not uncertainty in the known truth.</p>
+        <p>All conditional SDs use the actual <strong>generating variances</strong> to isolate the consequences of changing the fit objective. This is a simulation diagnostic, not an estimate of unknown measurement errors. Linear-intercept SDs and normal intervals are exact for fixed weights. Gaussian centroid/amplitude SDs are local approximations, using the full residual-curvature Hessian. Poisson/Gamma amplitude estimators are linear combinations of independent responses, with exact sampling variances; their log-intercept SDs use the local approximation SD(b̂) ≈ SD(Â)/Â. Normal intervals for these nonlinear shifts need not achieve 95% coverage, especially with few counts, skewed responses, or wrong fixed models.</p>
+        <p>Precisely, Var(b̂) = Σwᵢ²σᵢ²/(Σwᵢ)² for a line. If Â = Σcᵢyᵢ, Var(Â) = Σcᵢ²σᵢ². For Gaussian-fit parameters, the local covariance is H⁻¹BH⁻¹, with B = JᵀW diag(σᵢ²) WJ and H = JᵀWJ − Σwᵢrᵢ∇²fᵢ. The residual-curvature term matters under misspecification.</p>
+        <p>If every Poisson count in a realisation is zero, Â = 0 and b̂ tends to −∞: no finite log-intercept or symmetric interval exists. These cases are counted explicitly, excluded from shift histograms and finite-fit summaries, and never replaced by zero shifts. Such summaries are conditional on a finite estimate and are <strong>not</strong> unconditional bias estimates. Boundary/singular Gaussian fits also lack symmetric intervals. Coverage reports the fraction of available intervals shift ± 1.959964 SD containing zero or the noiseless reference, with its denominator; it is conditional on availability. MC SE = empirical SD/√(number of finite estimates). One realisation cannot establish empirical spread or MC SE.</p>
+        <h3>How to explore</h3>
+        <p>Start with Wrong peak width or Wrong line slope, compare likelihood fitting with unweighted least squares, then set both fixed-parameter endpoints to 1. Compare mean shifts to their noiseless references: more realisations reduce MC SE, not model bias. Poisson counts and Gamma response reveal why a likelihood must match the observation process.</p>
+        <p>Data settings are staged until Generate data. New noise increments the seed and applies those settings; Reset restores the default experiment. All models share paired realisations. Fit controls refit those exact observations; figure, selected realisation and annotation controls only redraw. Every realisation is fitted; only the faint ensemble display is capped at 100 deterministically chosen curves per model.</p>
+        <p>Gaussian centroids are searched across the sampled x interval with analytic amplitude profiling and local refinement. A peak outside that range cannot be reliably identified here. Histograms use common bins and unit area over finite shifts. Bias–Width / Slope shows a descriptive line through paired-realisation trends: inner bands are ±1.96 MC SE of the mean trend, outer bands ±1.96 SD of realisation trends. They are normal approximations, not classical independent-observation regression prediction intervals or a guarantee of linearity.</p>
+        <p>Explicit limits prevent browser lockups or unresolved numerical results: at most 1,000,000 observations, 60,000,000 estimated fit work units, 100,000,000 expected Poisson counts per observation, and Gamma shape at least 0.05 (relative SD at most √20). Unsupported combinations produce an error; no observations are thinned or noise scales clipped.</p>
       </details>
     </main>
   </div>

@@ -8,7 +8,7 @@ const config = overrides => ({
   xmin: -4, xmax: 4, noiseMin: -2, noiseMax: -1, ...overrides
 });
 const settings = overrides => ({
-  widthMin: .9, widthMax: 1.1, models: 3, weighting: "legacy", residual: false, ...overrides
+  widthMin: .9, widthMax: 1.1, models: 3, weighting: "known", ...overrides
 });
 const close = (actual, expected, tolerance = 1e-9) =>
   assert.ok(Math.abs(actual - expected) <= tolerance, `${actual} != ${expected} (tolerance ${tolerance})`);
@@ -29,7 +29,7 @@ test("seeded observations are repeatable, use the actual noise SD, and do not co
   } finally { Math.random = original; }
 });
 
-test("all noise-generation branches preserve the R endpoint definitions", () => {
+test("noise schedules use scale endpoints and each family has the stated generating variance", () => {
   const a = M.createData(config({ noise: "constant" }));
   a.sigma.forEach(s => close(s, .055));
   const b = M.createData(config({ noise: "linear" }));
@@ -38,6 +38,20 @@ test("all noise-generation branches preserve the R endpoint definitions", () => 
   c.sigma.forEach(s => close(s, .1));
   const d = M.createData(config({ family: "linear", samples: 3, xmin: -1, xmax: 1 }));
   assert.deepEqual(d.truth, [-1, 0, 1]);
+  for (const family of ["poissonian", "gamma"]) {
+    const data = M.createData(config({ family }));
+    data.x.forEach((v, i) => {
+      close(data.truth[i], Math.exp(v));
+      close(data.scale[i], 10 ** (-2 + i / (data.x.length - 1)));
+      if (family === "poissonian") {
+        close(data.exposure[i], 1 / data.scale[i] ** 2);
+        close(data.sigma[i] ** 2, data.truth[i] / data.exposure[i]);
+      } else {
+        close(data.shape[i], 1 / data.scale[i] ** 2);
+        close(data.sigma[i] ** 2, data.truth[i] ** 2 / data.shape[i]);
+      }
+    });
+  }
 });
 
 test("linear intercept known answers and exact heteroskedastic propagated SD", () => {
@@ -48,19 +62,15 @@ test("linear intercept known answers and exact heteroskedastic propagated SD", (
   close(fitted.se, 1 / Math.sqrt(1 + .25 + .0625));
   const equal = M.fit(x, y, sigma, 2, "linear", M.weights(sigma, "equal"));
   close(equal.se, Math.sqrt(21) / 3);
-  const legacy = M.fit(x, y, sigma, 2, "linear", M.weights(sigma, "legacy"));
-  close(legacy.se, Math.sqrt(3) / 1.75);
 });
 
 test("wrong slope creates a weight-dependent noiseless bias, not a rescaling of uncertainty", () => {
   const x = [-1, 0, 1], sigma = [.1, .2, .4];
   const known = M.fit(x, x, sigma, .8, "linear", M.weights(sigma, "known"));
-  const legacy = M.fit(x, x, sigma, .8, "linear", M.weights(sigma, "legacy"));
   const equal = M.fit(x, x, sigma, .8, "linear", M.weights(sigma, "equal"));
   close(known.shift, .2 * (-100 + 6.25) / 131.25);
-  close(legacy.shift, .2 * (-10 + 2.5) / 17.5);
   close(equal.shift, 0);
-  assert.ok(known.se < legacy.se && legacy.se < equal.se);
+  assert.ok(known.se < equal.se);
 });
 
 test("Gaussian amplitude profiling recovers a known shifted, scaled density", () => {
@@ -117,23 +127,113 @@ test("linear normal intervals cover the reference, not necessarily the misspecif
   assert.ok(groups[1].summary.coverageTruth > .925);
 });
 
-test("residual heuristic fixes the linear slope call, reuses data, and makes no analytic coverage claim", () => {
-  const d = M.createData(config({ family: "linear", noise: "constant", samples: 61, repeats: 8 }));
-  const before = JSON.stringify(d);
-  const groups = M.compare(d, settings({ residual: true }));
-  assert.equal(JSON.stringify(d), before);
-  assert.ok(groups.every(g => g.fits.every(f => f.se === null && Number.isFinite(f.shift))));
-  assert.ok(groups.every(g => g.summary.coverageTruth === null && g.summary.intervalCount === 0));
-  assert.ok(groups.every(g => g.reference.se > 0));
-  const x = [0, 1, 2, 3], y = [0, 0, 0, 10], base = x.map(() => 1);
-  assert.throws(() => M.residualWeights(x, y, { shift: 0, amplitude: null }, 1, "linear", base), Astro.ValidationError);
+test("Poisson fitting maximizes the count likelihood with known exposure, not a Gaussian objective", () => {
+  const x = [-Math.LN2, 0, Math.LN2], g = [.5, 1, 2], exposure = [10, 2, 1], counts = [3, 4, 5];
+  const y = counts.map((n, i) => n / exposure[i]), sigma = g.map((mu, i) => Math.sqrt(mu / exposure[i]));
+  const fitted = M.fit(x, y, sigma, 1, "poissonian", M.weights(sigma, "known"), { exposure });
+  close(fitted.amplitude, 12 / 9);
+  close(fitted.shift, Math.log(12 / 9));
+  close(fitted.amplitudeSE, 1 / 3);
+  close(fitted.se, .25);
+  const logLikelihood = a => counts.reduce((s, n, i) => s + n * Math.log(a * exposure[i] * g[i]) - a * exposure[i] * g[i], 0);
+  const equal = M.fit(x, y, sigma, 1, "poissonian", M.weights(sigma, "equal"), { weighting: "equal" });
+  close(equal.amplitude, 12.15 / 5.25);
+  assert.ok(logLikelihood(fitted.amplitude) > logLikelihood(equal.amplitude));
+  for (const factor of [.8, 1.2]) assert.ok(logLikelihood(fitted.amplitude) > logLikelihood(factor * fitted.amplitude));
+  assert.ok(fitted.amplitudeSE < equal.amplitudeSE);
+  M.predict(x, fitted, 1, "poissonian").forEach((v, i) => close(v, fitted.amplitude * g[i]));
 });
 
-test("Gaussian residual correction profiles amplitude and reports empirical-only noisy-fit uncertainty", () => {
-  const d = M.createData(config({ noise: "constant", repeats: 8 }));
-  const groups = M.compare(d, settings({ residual: true }));
-  assert.ok(groups.every(g => g.fits.every(f => Number.isFinite(f.amplitude) && f.amplitudeSE === null && f.se === null)));
-  assert.ok(groups.every(g => g.summary.sd > 0 && g.summary.coverageReference === null));
+test("Gamma fitting maximizes the shape/rate likelihood and propagates amplitude and log-intercept uncertainty", () => {
+  const x = [-Math.LN2, 0, Math.LN2], g = [.5, 1, 2], shape = [3, .5, 2], y = [.3, 2, 5];
+  const sigma = g.map((mu, i) => mu / Math.sqrt(shape[i]));
+  const fitted = M.fit(x, y, sigma, 1, "gamma", M.weights(sigma, "known"), { shape });
+  close(fitted.amplitude, 7.8 / 5.5);
+  close(fitted.shift, Math.log(7.8 / 5.5));
+  close(fitted.amplitudeSE, 1 / Math.sqrt(5.5));
+  close(fitted.se, fitted.amplitudeSE / fitted.amplitude);
+  const logLikelihood = a => y.reduce((s, value, i) => s - shape[i] * (Math.log(a * g[i]) + value / (a * g[i])), 0);
+  const equal = M.fit(x, y, sigma, 1, "gamma", M.weights(sigma, "equal"), { weighting: "equal" });
+  close(equal.amplitude, 12.15 / 5.25);
+  assert.ok(logLikelihood(fitted.amplitude) > logLikelihood(equal.amplitude));
+  for (const factor of [.8, 1.2]) assert.ok(logLikelihood(fitted.amplitude) > logLikelihood(factor * fitted.amplitude));
+  assert.ok(fitted.amplitudeSE < equal.amplitudeSE);
+});
+
+test("seeded Poisson draws remain integer counts and reproduce small and large count moments", () => {
+  for (const lambda of [.1, 10, 30, 1e6]) {
+    const noise = -.5 * Math.log10(lambda);
+    const c = config({ family: "poissonian", noise: "constant", samples: 2, repeats: 10000,
+      xmin: 0, xmax: Math.LN2, noiseMin: noise, noiseMax: noise });
+    const data = M.createData(c), values = data.observations.map(y => y[0] * data.exposure[0]);
+    assert.deepEqual(data.observations, M.createData(c).observations);
+    values.forEach(n => { assert.ok(n >= 0); close(n, Math.round(n), 1e-7); });
+    const n = values.length, avg = values.reduce((s, v) => s + v, 0) / n;
+    const variance = values.reduce((s, v) => s + (v - avg) ** 2, 0) / (n - 1);
+    close(avg, lambda, 5 * Math.sqrt(lambda / n));
+    close(variance / lambda, 1, 5 * Math.sqrt((2 + 1 / lambda) / n));
+  }
+});
+
+test("seeded Gamma observations are positive with the requested mean and variance, including shape below one", () => {
+  for (const shape of [.1, 2, 10000]) {
+    const noise = -.5 * Math.log10(shape);
+    const c = config({ family: "gamma", noise: "constant", samples: 2, repeats: 10000,
+      xmin: 0, xmax: Math.LN2, noiseMin: noise, noiseMax: noise });
+    const data = M.createData(c), values = data.observations.map(y => y[0]);
+    assert.deepEqual(data.observations, M.createData(c).observations);
+    assert.ok(values.every(v => Number.isFinite(v) && v > 0));
+    const n = values.length, avg = values.reduce((s, v) => s + v, 0) / n;
+    const variance = values.reduce((s, v) => s + (v - avg) ** 2, 0) / (n - 1);
+    close(avg, 1, 5 / Math.sqrt(shape * n));
+    close(variance * shape, 1, 5 * Math.sqrt((2 + 6 / shape) / n));
+  }
+});
+
+test("positive-response amplitude variances match repeated experiments even with a wrong fixed slope", () => {
+  for (const family of ["poissonian", "gamma"]) {
+    const data = M.createData(config({ family, samples: 11, repeats: 3000, xmin: -1, xmax: 1, noiseMin: -.4, noiseMax: .1 }));
+    const before = JSON.stringify(data);
+    for (const weighting of ["known", "equal"]) {
+      const groups = M.compare(data, settings({ weighting, widthMin: .7, widthMax: 1.3 }));
+      close(groups[1].reference.shift, 0);
+      for (const group of groups) {
+        const values = group.fits.map(f => f.amplitude), n = values.length;
+        const avg = values.reduce((s, v) => s + v, 0) / n;
+        const sd = Math.sqrt(values.reduce((s, v) => s + (v - avg) ** 2, 0) / (n - 1));
+        close(avg, group.reference.amplitude, 5 * group.reference.amplitudeSE / Math.sqrt(n));
+        close(sd / group.reference.amplitudeSE, 1, .1);
+      }
+    }
+    assert.equal(JSON.stringify(data), before, "Changing objective must not change counts or responses");
+  }
+});
+
+test("zero total counts produce an unbounded log-intercept, never a fabricated zero shift or uncertainty", () => {
+  const data = M.createData(config({ family: "poissonian", samples: 2, repeats: 8, xmin: -10, xmax: -9, noiseMin: 1, noiseMax: 1 }));
+  assert.ok(data.observations.every(y => y.every(v => v === 0)));
+  for (const weighting of ["known", "equal"]) {
+    const groups = M.compare(data, settings({ weighting }));
+    for (const g of groups) {
+      assert.ok(g.fits.every(f => f.shift === null && f.se === null && f.amplitude === 0 && f.boundary));
+      assert.deepEqual(M.predict(data.x, g.fits[0], g.width, "poissonian"), [0, 0]);
+      assert.equal(g.summary.finiteCount, 0);
+      assert.equal(g.summary.mean, null);
+      assert.equal(g.summary.sd, null);
+      assert.equal(g.summary.mcse, null);
+      assert.equal(g.summary.intervalCount, 0);
+      assert.equal(g.summary.coverageTruth, null);
+      assert.equal(g.summary.boundaryCount, 8);
+      assert.ok(Number.isFinite(g.reference.shift) && g.reference.se > 0);
+    }
+    assert.throws(() => M.biasTrend(groups), /finite paired/);
+  }
+  const summary = M.summarize([{ shift: null, se: null, boundary: true }, { shift: 0, se: .1 }, { shift: .2, se: .1 }], { shift: 0, se: .1 });
+  close(summary.mean, .1);
+  close(summary.mcse, .1);
+  assert.equal(summary.finiteCount, 2);
+  assert.equal(summary.intervalCount, 2);
+  close(summary.coverageTruth, .5);
 });
 
 test("paired trend uncertainty uses independent realisations, not model count", () => {
@@ -144,6 +244,8 @@ test("paired trend uncertainty uses independent realisations, not model count", 
   close(trend[0].sd, Math.sqrt(5 / 3));
   close(trend[0].meanSE, Math.sqrt(5 / 3) / 2);
   assert.throws(() => M.biasTrend(groups.map(g => ({ ...g, width: 1 }))), Astro.ValidationError);
+  const incomplete = groups.map(g => ({ ...g, fits: [...g.fits, { shift: null }] }));
+  assert.deepEqual(M.biasTrend(incomplete), trend, "An unbounded estimate is not a zero-shift paired realisation");
 });
 
 test("one realisation and repeated model widths have honest unavailable empirical summaries", () => {
@@ -158,7 +260,7 @@ test("one realisation and repeated model widths have honest unavailable empirica
 
 test("unsupported, reversed, nonfinite, underidentified and oversized inputs fail explicitly", () => {
   for (const change of [
-    { family: "gamma" }, { family: "poissonian" }, { noise: "oops" }, { seed: -1 },
+    { family: "unsupported" }, { noise: "oops" }, { seed: -1 },
     { seed: 1.2 }, { samples: 1 }, { samples: 2 }, { repeats: 0 }, { xmin: 4, xmax: -4 },
     { noiseMin: -1, noiseMax: -2 }, { noiseMax: NaN }, { xmin: -11 }, { samples: 10000, repeats: 10000 }
   ]) assert.throws(() => M.createData(config(change)), Astro.ValidationError);
@@ -169,4 +271,10 @@ test("unsupported, reversed, nonfinite, underidentified and oversized inputs fai
   assert.throws(() => M.compare(large, settings()), /budget/);
   assert.throws(() => M.fit([0, 1], [1], [1, 1], 1, "linear", [1, 1]), Astro.ValidationError);
   assert.throws(() => M.fit([0, 1], [1, 2], [1, 0], 1, "linear", [1, 1]), Astro.ValidationError);
+  assert.throws(() => M.createData(config({ family: "gamma", noiseMax: 1 })), /Gamma relative noise/);
+  assert.throws(() => M.createData(config({ family: "poissonian", xmin: 9, xmax: 10, noiseMin: -3 })), /Poisson means/);
+  for (const family of ["poissonian", "gamma"]) {
+    assert.throws(() => M.fit([0, 1], [-1, 2], [1, 1], 1, family, [1, 1], { weighting: "equal" }), Astro.ValidationError);
+    assert.throws(() => M.fit([0, 1], [1, 2], [1, 1], 1, family, [1, 1]), /required/);
+  }
 });
