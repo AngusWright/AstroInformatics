@@ -59,9 +59,11 @@ runBrowser("ShiftFitting", async b => {
     }
   }
   for (const family of ["gaussian", "linear", "poissonian", "gamma"]) {
+    await b.change("seed", 2026);
     await b.click(`preset-${family}`);
     await b.healthy();
     assert.equal(await b.value("model_type"), family);
+    assert.equal(await b.value("seed"), "666");
     assert.equal(await b.value("weighting"), "known");
     const fixedData = await b.evaluate("document.getElementById('main').dataset.observations");
     if (family === "poissonian" || family === "gamma") {
@@ -109,7 +111,7 @@ runBrowser("ShiftFitting", async b => {
     await b.healthy();
     if (mode === "bias") assert.match(await b.text("plot-note"), /No finite-shift histogram/);
   }
-  await b.click("reset");
+  await b.click("reset-button");
   await b.healthy();
   assert.equal(await b.value("model_type"), "gaussian");
   assert.equal(await b.value("seed"), "666");
@@ -149,7 +151,7 @@ runBrowser("ShiftFitting", async b => {
   await b.change("n_noise", 1);
   await b.click("generate");
   await b.healthy();
-  await b.click("reset");
+  await b.click("reset-button");
   await b.healthy();
   await b.change("plot_type", "data_model");
   assert.equal(await b.hasColour("fit-plot", [24, 126, 145]), true);
