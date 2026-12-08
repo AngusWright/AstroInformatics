@@ -269,7 +269,7 @@
       $("seed").value = String(seed + 1);
       generate();
     }));
-    $("reset").addEventListener("click", () => guard(() => { $("controls").reset(); generate(); }));
+    $("reset-button").addEventListener("click", () => guard(() => { $("controls").reset(); generate(); }));
     document.querySelectorAll("[data-preset]").forEach(button => button.addEventListener("click", () => guard(() => {
       $("controls").reset();
       for (const [id, value] of Object.entries(presets[button.dataset.preset])) $(id).value = String(value);
